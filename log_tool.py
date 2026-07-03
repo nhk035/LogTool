@@ -1,6 +1,9 @@
 # log_tool.py
 import os
 import re
+import asyncio
+import tkinter as tk
+from tkinter import filedialog
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse
 import uvicorn
@@ -21,22 +24,19 @@ HTML_CONTENT = """
         h2 { margin-top: 0; border-bottom: 1px solid #eee; padding-bottom: 10px; color: #444; }
         label { font-weight: 600; color: #555; }
         input[type="text"], textarea, select { width: 100%; padding: 8px; margin-top: 5px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; }
-        textarea { font-family: monospace; resize: vertical; }
-        .btn { padding: 8px 18px; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; transition: 0.2s; }
+        .btn { padding: 10px 18px; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; transition: 0.2s; font-size: 14px; }
         .btn-green { background: #28a745; } .btn-green:hover { background: #218838; }
         .btn-blue { background: #007bff; } .btn-blue:hover { background: #0069d9; }
         .btn-red { background: #dc3545; } .btn-red:hover { background: #c82333; }
-        .row { display: flex; gap: 15px; align-items: flex-end; }
-        .row > div { flex: 1; }
-        .radio-group { margin-bottom: 15px; }
-        .radio-item { margin-right: 20px; display: inline-block; }
-        #fileListContainer { max-height: 200px; overflow-y: auto; border: 1px solid #eee; margin-top: 15px; padding: 10px; background: #fafafa; display: none; }
+        .btn:disabled { background: #ccc; cursor: not-allowed; }
+        .btn-group { display: flex; gap: 15px; margin-bottom: 15px; }
+        #fileListContainer { max-height: 250px; overflow-y: auto; border: 1px solid #eee; margin-top: 15px; padding: 10px; background: #fafafa; display: none; border-radius: 4px; }
         .file-item { padding: 3px 0; display: flex; align-items: center; gap: 8px; }
         #statusMsg { margin-top: 12px; font-weight: bold; font-size: 14px; }
         #results { max-height: 60vh; overflow-y: scroll; border: 1px solid #ddd; padding: 10px; background: #1e1e1e; color: #d4d4d4; font-family: 'Consolas', monospace; font-size: 12px; border-radius: 4px; }
         .log-line { white-space: pre-wrap; word-break: break-all; border-bottom: 1px dashed #333; padding: 2px 0; }
         .search-status { font-weight: bold; color: #007bff; margin-bottom: 10px; display: flex; justify-content: space-between; }
-        .spinner { border: 3px solid #f3f3f3; border-top: 3px solid #3498db; border-radius: 50%; width: 15px; height: 15px; animation: spin 1s linear infinite; display: inline-block; margin-right: 5px; }
+        .spinner { border: 3px solid #f3f3f3; border-top: 3px solid #3498db; border-radius: 50%; width: 15px; height: 15px; animation: spin 1s linear infinite; display: inline-block; margin-right: 5px; vertical-align: middle; }
         @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
     </style>
 </head>
@@ -44,28 +44,11 @@ HTML_CONTENT = """
     <div class="container">
         <!-- 文件选择区 -->
         <div class="panel">
-            <h2>1. 选择日志来源</h2>
-            <div class="radio-group">
-                <label class="radio-item"><input type="radio" name="sourceMode" value="dir" checked onchange="toggleMode()"> 扫描文件夹路径</label>
-                <label class="radio-item"><input type="radio" name="sourceMode" value="file" onchange="toggleMode()"> 直接指定文件路径(多个文件换行)</label>
+            <h2>1. 选择日志来源 (系统原生弹窗)</h2>
+            <div class="btn-group">
+                <button class="btn btn-blue" onclick="pickFolder()"> choice 文件夹</button>
+                <button class="btn btn-blue" onclick="pickFiles()"> choice 多个文件</button>
             </div>
-
-            <!-- 模式1：文件夹 -->
-            <div id="dirModeBox">
-                <label>输入文件夹绝对路径 (例如: C:/logs 或 /var/log/myapp)</label>
-                <div class="row" style="margin-top:5px;">
-                    <div><input type="text" id="folderPath" placeholder="粘贴你的文件夹路径"></div>
-                    <div style="flex:0 0 100px;"><button class="btn btn-blue" style="width:100%;" onclick="loadFiles()">扫描路径</button></div>
-                </div>
-            </div>
-
-            <!-- 模式2：指定文件 -->
-            <div id="fileModeBox" style="display:none;">
-                <label>输入文件绝对路径 (每行一个文件路径)</label>
-                <textarea id="filePathsText" rows="4" placeholder="例如:&#10;C:/logs/app.log&#10;D:/serverlogs/error.log"></textarea>
-                <div style="margin-top:5px;"><button class="btn btn-blue" onclick="addFiles()">校验并加载路径</button></div>
-            </div>
-
             <div id="statusMsg"></div>
             <div id="fileListContainer"></div>
         </div>
@@ -73,7 +56,7 @@ HTML_CONTENT = """
         <!-- 筛选条件区 -->
         <div class="panel">
             <h2>2. 设置筛选条件</h2>
-            <div class="row" style="margin-bottom:15px;">
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-bottom:15px;">
                 <div>
                     <label>包含关键字 (正选，多个用逗号分隔，代表同时包含)</label>
                     <input type="text" id="includeKeywords" placeholder="例如: ERROR,Timeout">
@@ -83,7 +66,7 @@ HTML_CONTENT = """
                     <input type="text" id="excludeKeywords" placeholder="例如: DEBUG,Ping">
                 </div>
             </div>
-            <div class="row">
+            <div style="display: grid; grid-template-columns: 1fr 200px 100px 100px; gap: 15px; align-items: flex-end;">
                 <div>
                     <label>匹配模式</label>
                     <select id="useRegex">
@@ -91,12 +74,9 @@ HTML_CONTENT = """
                         <option value="true">正则表达式匹配</option>
                     </select>
                 </div>
-                <div style="flex:0 0 200px;">
-                    <button class="btn btn-green" style="width:100%;" id="searchBtn" onclick="startSearch()" disabled>开始筛选</button>
-                </div>
-                <div style="flex:0 0 100px;">
-                    <button class="btn btn-red" style="width:100%;" onclick="stopSearch()">停止</button>
-                </div>
+                <div><button class="btn btn-green" style="width:100%;" id="searchBtn" onclick="startSearch()" disabled>开始筛选</button></div>
+                <div><button class="btn" style="background:#6c757d; width:100%;" onclick="clearFiles()">清空列表</button></div>
+                <div><button class="btn btn-red" style="width:100%;" onclick="stopSearch()">停止</button></div>
             </div>
         </div>
 
@@ -105,7 +85,7 @@ HTML_CONTENT = """
             <h2>3. 筛选结果</h2>
             <div class="search-status">
                 <span id="statusText">等待操作...</span>
-                <span><button class="btn" style="background:#6c757d; padding:4px 10px; font-size:12px;" onclick="document.getElementById('results').innerHTML='';">清空显示</button></span>
+                <button class="btn" style="background:#6c757d; padding:4px 10px; font-size:12px;" onclick="document.getElementById('results').innerHTML='';">清空显示</button>
             </div>
             <div id="results"></div>
         </div>
@@ -114,18 +94,9 @@ HTML_CONTENT = """
     <script>
         let eventSource = null;
 
-        function toggleMode() {
-            const mode = document.querySelector('input[name="sourceMode"]:checked').value;
-            document.getElementById('dirModeBox').style.display = mode === 'dir' ? 'block' : 'none';
-            document.getElementById('fileModeBox').style.display = mode === 'file' ? 'block' : 'none';
-            document.getElementById('statusMsg').innerText = '';
-            document.getElementById('fileListContainer').style.display = 'none';
-            document.getElementById('searchBtn').disabled = true;
-        }
-
         function setStatus(text, color) {
             const status = document.getElementById('statusMsg');
-            status.innerText = text;
+            status.innerHTML = text;
             status.style.color = color;
         }
 
@@ -136,7 +107,7 @@ HTML_CONTENT = """
             
             if (data.files.length === 0) {
                 container.style.display = 'none';
-                setStatus('未找到任何有效文件！', 'red');
+                setStatus('未选择任何文件或文件夹内无有效文件！', 'red');
                 document.getElementById('searchBtn').disabled = true;
                 return;
             }
@@ -147,10 +118,10 @@ HTML_CONTENT = """
                 const div = document.createElement('div');
                 div.className = 'file-item';
                 const cb = document.createElement('input');
-                cb.type = 'checkbox';
-                cb.checked = true;
+                cb.type = 'checkbox'; cb.checked = true;
                 cb.setAttribute('filepath', file.path);
                 
+                // 大于500MB标红提示
                 let sizeMb = (file.size / 1048576).toFixed(2);
                 let color = file.size > 500 * 1048576 ? 'red' : 'inherit';
                 cb.style.accentColor = color;
@@ -164,45 +135,39 @@ HTML_CONTENT = """
             });
 
             let statusText = `成功加载 ${data.files.length} 个文件，总计 ${(totalSize / 1048576).toFixed(2)} MB。`;
-            if (data.invalid_count > 0) {
-                statusText += ` (自动忽略了 ${data.invalid_count} 个无效路径)`;
-                setStatus(statusText, 'orange');
-            } else {
-                setStatus(statusText, 'green');
-            }
+            setStatus(statusText, 'green');
             document.getElementById('searchBtn').disabled = false;
         }
 
-        function loadFiles() {
-            const path = document.getElementById('folderPath').value.trim();
-            if (!path) { setStatus('请输入文件夹路径！', 'red'); return; }
-            
-            setStatus('正在扫描路径...', 'blue');
-            fetch('/api/scan_dir?path=' + encodeURIComponent(path))
-                .then(res => {
-                    if (!res.ok) return res.json().then(err => Promise.reject(err.error));
-                    return res.json();
-                })
-                .then(data => renderFileList(data))
-                .catch(err => {
-                    setStatus('扫描失败：' + err, 'red');
-                    document.getElementById('fileListContainer').style.display = 'none';
-                });
+        async function pickFolder() {
+            setStatus('<span class="spinner"></span> 正在弹出系统文件夹选择框...', 'blue');
+            try {
+                const res = await fetch('/api/pick_folder');
+                const data = await res.json();
+                if (data.error) setStatus('发生错误：' + data.error, 'red');
+                else renderFileList(data);
+            } catch (e) {
+                setStatus('请求失败：' + e, 'red');
+            }
         }
 
-        function addFiles() {
-            const pathsText = document.getElementById('filePathsText').value.trim();
-            if (!pathsText) { setStatus('请输入文件路径！', 'red'); return; }
-            
-            setStatus('正在校验文件路径...', 'blue');
-            fetch('/api/check_files', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ paths: pathsText })
-            })
-            .then(res => res.json())
-            .then(data => renderFileList(data))
-            .catch(err => setStatus('校验失败：' + err, 'red'));
+        async function pickFiles() {
+            setStatus('<span class="spinner"></span> 正在弹出系统文件选择框... (支持Ctrl/Shift多选)', 'blue');
+            try {
+                const res = await fetch('/api/pick_files');
+                const data = await res.json();
+                if (data.error) setStatus('发生错误：' + data.error, 'red');
+                else renderFileList(data);
+            } catch (e) {
+                setStatus('请求失败：' + e, 'red');
+            }
+        }
+
+        function clearFiles() {
+            document.getElementById('fileListContainer').innerHTML = '';
+            document.getElementById('fileListContainer').style.display = 'none';
+            document.getElementById('statusMsg').innerText = '';
+            document.getElementById('searchBtn').disabled = true;
         }
 
         function startSearch() {
@@ -218,7 +183,7 @@ HTML_CONTENT = """
 
             document.getElementById('results').innerHTML = '';
             const status = document.getElementById('statusText');
-            status.innerHTML = '<span class="spinner"></span> 正在准备读取和流式匹配...';
+            status.innerHTML = '<span class="spinner"></span> 正在准备读取和流式匹配... (500MB以上大文件请耐心等待)';
             
             if (eventSource) eventSource.close();
 
@@ -233,7 +198,7 @@ HTML_CONTENT = """
             eventSource.onmessage = function(event) {
                 if (event.data === '__DONE__') {
                     eventSource.close();
-                    status.innerHTML = `搜索完成！共找到 <b style="color:green">${count}</b> 条记录。`;
+                    status.innerHTML = `搜索完成！共找到 <b style="color:green">${count}</b> 条匹配记录。`;
                     return;
                 }
                 if (event.data.startsWith('__STATUS__')) {
@@ -247,6 +212,7 @@ HTML_CONTENT = """
                 div.innerText = event.data;
                 resultsDiv.appendChild(div);
 
+                // 性能保护机制
                 if (count > 10000) {
                     if (count === 10001) {
                         const warn = document.createElement('div');
@@ -279,46 +245,57 @@ HTML_CONTENT = """
 async def read_root():
     return HTML_CONTENT
 
-@app.get("/api/scan_dir")
-async def scan_dir(path: str = Query(...)):
-    if not os.path.exists(path):
-        return JSONResponse({"error": "路径不存在，请检查拼写"}, status_code=400)
-    
-    if os.path.isfile(path):
-        return {"files": [{"name": os.path.basename(path), "path": path, "size": os.path.getsize(path)}], "invalid_count": 0}
-        
-    if not os.path.isdir(path):
-        return JSONResponse({"error": "路径既不是文件也不是文件夹"}, status_code=400)
-    
-    files = []
-    for root, _, filenames in os.walk(path):
-        for filename in filenames:
-            file_path = os.path.join(root, filename)
-            if not filename.endswith(('.zip', '.gz', '.tar', '.exe', '.dll')):
-                files.append({
-                    "name": os.path.relpath(file_path, path), # 显示相对路径更整洁
-                    "path": file_path,
-                    "size": os.path.getsize(file_path)
-                })
-    return {"files": files, "invalid_count": 0}
+# === 系统 UI 弹窗逻辑 ===
+def get_folder_blocking():
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)  # 保证弹窗在最前
+    folder_path = filedialog.askdirectory(title="选择日志所在文件夹")
+    root.destroy()
+    return folder_path
 
-@app.post("/api/check_files")
-async def check_files(payload: dict):
-    paths_text = payload.get("paths", "")
-    paths = paths_text.splitlines()
-    
-    files = []
-    invalid_count = 0
-    for p in paths:
-        p = p.strip()
-        if not p: continue
-        if os.path.isfile(p):
-            files.append({"name": os.path.basename(p), "path": p, "size": os.path.getsize(p)})
-        else:
-            invalid_count += 1
+def get_files_blocking():
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    file_paths = filedialog.askopenfilenames(title="选择一个或多个日志文件 (支持Ctrl/Shift多选)")
+    root.destroy()
+    return file_paths
+
+@app.get("/api/pick_folder")
+async def pick_folder():
+    try:
+        # 将阻塞的 GUI 弹窗放到独立线程中执行，避免卡死 FastAPI 事件循环
+        folder_path = await asyncio.to_thread(get_folder_blocking)
+        if not folder_path:
+            return {"files": [], "invalid_count": 0}
             
-    return {"files": files, "invalid_count": invalid_count}
+        files = []
+        for root_dir, _, filenames in os.walk(folder_path):
+            for filename in filenames:
+                file_path = os.path.join(root_dir, filename)
+                if not filename.endswith(('.zip', '.gz', '.tar', '.exe', '.dll')):
+                    files.append({
+                        "name": os.path.relpath(file_path, folder_path),
+                        "path": file_path,
+                        "size": os.path.getsize(file_path)
+                    })
+        return {"files": files, "invalid_count": 0}
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
 
+@app.get("/api/pick_files")
+async def pick_files():
+    try:
+        file_paths = await asyncio.to_thread(get_files_blocking)
+        files = []
+        for fp in file_paths:
+            files.append({"name": os.path.basename(fp), "path": fp, "size": os.path.getsize(fp)})
+        return {"files": files, "invalid_count": 0}
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+# === 筛选与流式渲染逻辑 ===
 @app.get("/api/search")
 async def search_logs(request: Request, files: str = Query(...), includes: str = Query(""), excludes: str = Query(""), useRegex: str = Query("false")):
     
@@ -369,4 +346,5 @@ async def search_logs(request: Request, files: str = Query(...), includes: str =
 
 if __name__ == "__main__":
     print("日志工具已启动，请在浏览器访问: http://127.0.0.1:8000")
+    print("提示: 点击网页上的按钮会弹出系统原生的选择框。")
     uvicorn.run(app, host="0.0.0.0", port=8000)

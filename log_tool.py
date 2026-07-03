@@ -67,12 +67,19 @@ HTML_CONTENT = """
                     <input type="text" id="excludeKeywords" placeholder="例如: DEBUG,Ping">
                 </div>
             </div>
-            <div style="display: grid; grid-template-columns: 1fr 200px 100px 100px; gap: 15px; align-items: flex-end;">
+            <div style="display: grid; grid-template-columns: 1fr 1fr 200px 100px 100px; gap: 15px; align-items: flex-end;">
                 <div>
                     <label>匹配模式</label>
                     <select id="useRegex">
                         <option value="false">普通文本包含匹配</option>
                         <option value="true">正则表达式匹配</option>
+                    </select>
+                </div>
+                <div>
+                    <label>大小写敏感</label>
+                    <select id="ignoreCase">
+                        <option value="true">忽略大小写</option>
+                        <option value="false">区分大小写</option>
                     </select>
                 </div>
                 <div><button class="btn btn-green" style="width:100%;" id="searchBtn" onclick="startSearch()" disabled>开始筛选</button></div>
@@ -175,6 +182,7 @@ HTML_CONTENT = """
             const includes = document.getElementById('includeKeywords').value;
             const excludes = document.getElementById('excludeKeywords').value;
             const useRegex = document.getElementById('useRegex').value;
+            const ignoreCase = document.getElementById('ignoreCase').value;
             
             const checkboxes = document.querySelectorAll('#fileListContainer input[type="checkbox"]');
             let selectedFiles = [];
@@ -191,7 +199,11 @@ HTML_CONTENT = """
             document.getElementById('stopBtn').disabled = false;
 
             const params = new URLSearchParams({
-                includes: includes, excludes: excludes, useRegex: useRegex, files: selectedFiles.join(',')
+                includes: includes, 
+                excludes: excludes, 
+                useRegex: useRegex, 
+                ignoreCase: ignoreCase, // 传递是否忽略大小写
+                files: selectedFiles.join(',')
             });
 
             eventSource = new EventSource('/api/search?' + params.toString());
@@ -199,7 +211,6 @@ HTML_CONTENT = """
             const resultsDiv = document.getElementById('results');
 
             eventSource.onmessage = function(event) {
-                // 拦截器：如果正在停止，直接丢弃后续残余数据，不渲染DOM
                 if (isStopping) return;
 
                 if (event.data === '__DONE__') {
@@ -239,8 +250,8 @@ HTML_CONTENT = """
 
         function stopSearch() {
             if (eventSource) {
-                isStopping = true; // 立刻加锁，停止渲染
-                eventSource.close(); // 立刻切断前端网络流
+                isStopping = true;
+                eventSource.close();
                 eventSource = null;
                 document.getElementById('statusText').innerHTML = "用户手动停止搜索。";
                 document.getElementById('stopBtn').disabled = true;
@@ -305,19 +316,29 @@ async def pick_files():
 
 # === 筛选与流式渲染逻辑 (全面异步化优化) ===
 @app.get("/api/search")
-async def search_logs(request: Request, files: str = Query(...), includes: str = Query(""), excludes: str = Query(""), useRegex: str = Query("false")):
+async def search_logs(request: Request, files: str = Query(...), includes: str = Query(""), excludes: str = Query(""), useRegex: str = Query("false"), ignoreCase: str = Query("true")):
     
     file_list = files.split(',')
     inc_list = [k.strip() for k in includes.split(',') if k.strip()]
     exc_list = [k.strip() for k in excludes.split(',') if k.strip()]
+    
     is_regex = useRegex.lower() == "true"
+    is_ignore_case = ignoreCase.lower() == "true"
 
+    # 预编译正则表达式或进行文本预处理
     if is_regex:
-        inc_patterns = [re.compile(k) for k in inc_list]
-        exc_patterns = [re.compile(k) for k in exc_list]
+        # 正则模式下，使用 re.IGNORECASE 标志
+        flags = re.IGNORECASE if is_ignore_case else 0
+        inc_patterns = [re.compile(k, flags) for k in inc_list]
+        exc_patterns = [re.compile(k, flags) for k in exc_list]
     else:
-        inc_patterns = inc_list
-        exc_patterns = exc_list
+        # 文本模式下，如果忽略大小写，将关键词转为小写，稍后比对时也转小写
+        if is_ignore_case:
+            inc_patterns = [k.lower() for k in inc_list]
+            exc_patterns = [k.lower() for k in exc_list]
+        else:
+            inc_patterns = inc_list
+            exc_patterns = exc_list
 
     async def event_generator():
         total_count = 0
@@ -332,17 +353,21 @@ async def search_logs(request: Request, files: str = Query(...), includes: str =
                 yield f"data: __STATUS__当前匹配 {match_count} 条。开始读取: {os.path.basename(file_path)} ...{chr(10)}{chr(10)}"
             
             try:
-                # 异步逐行读取大文件，不阻塞主事件循环
                 async with aiofiles.open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
                     async for line in f:
                         total_count += 1
                         
-                        # 关键优化点：让出控制权，瞬间响应客户端断开连接请求
                         if total_count % 100 == 0:
                             if await request.is_disconnected(): return
 
-                        inc_match = all(p.search(line) if is_regex else (p in line) for p in inc_patterns) if inc_patterns else True
-                        exc_match = any(p.search(line) if is_regex else (p in line) for p in exc_patterns) if exc_patterns else False
+                        # 大小写处理逻辑
+                        if is_ignore_case and not is_regex:
+                            check_line = line.lower()
+                        else:
+                            check_line = line
+
+                        inc_match = all(p.search(check_line) if is_regex else (p in check_line) for p in inc_patterns) if inc_patterns else True
+                        exc_match = any(p.search(check_line) if is_regex else (p in check_line) for p in exc_patterns) if exc_patterns else False
 
                         if inc_match and not exc_match:
                             match_count += 1

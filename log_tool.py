@@ -2,6 +2,7 @@
 import os
 import re
 import asyncio
+import aiofiles
 import tkinter as tk
 from tkinter import filedialog
 from fastapi import FastAPI, Query, Request
@@ -46,8 +47,8 @@ HTML_CONTENT = """
         <div class="panel">
             <h2>1. 选择日志来源 (系统原生弹窗)</h2>
             <div class="btn-group">
-                <button class="btn btn-blue" onclick="pickFolder()"> choice 文件夹</button>
-                <button class="btn btn-blue" onclick="pickFiles()"> choice 多个文件</button>
+                <button class="btn btn-blue" onclick="pickFolder()">选择 文件夹</button>
+                <button class="btn btn-blue" onclick="pickFiles()">选择 多个文件</button>
             </div>
             <div id="statusMsg"></div>
             <div id="fileListContainer"></div>
@@ -76,7 +77,7 @@ HTML_CONTENT = """
                 </div>
                 <div><button class="btn btn-green" style="width:100%;" id="searchBtn" onclick="startSearch()" disabled>开始筛选</button></div>
                 <div><button class="btn" style="background:#6c757d; width:100%;" onclick="clearFiles()">清空列表</button></div>
-                <div><button class="btn btn-red" style="width:100%;" onclick="stopSearch()">停止</button></div>
+                <div><button class="btn btn-red" style="width:100%;" id="stopBtn" onclick="stopSearch()">停止</button></div>
             </div>
         </div>
 
@@ -93,6 +94,7 @@ HTML_CONTENT = """
 
     <script>
         let eventSource = null;
+        let isStopping = false;
 
         function setStatus(text, color) {
             const status = document.getElementById('statusMsg');
@@ -121,7 +123,6 @@ HTML_CONTENT = """
                 cb.type = 'checkbox'; cb.checked = true;
                 cb.setAttribute('filepath', file.path);
                 
-                // 大于500MB标红提示
                 let sizeMb = (file.size / 1048576).toFixed(2);
                 let color = file.size > 500 * 1048576 ? 'red' : 'inherit';
                 cb.style.accentColor = color;
@@ -186,6 +187,8 @@ HTML_CONTENT = """
             status.innerHTML = '<span class="spinner"></span> 正在准备读取和流式匹配... (500MB以上大文件请耐心等待)';
             
             if (eventSource) eventSource.close();
+            isStopping = false;
+            document.getElementById('stopBtn').disabled = false;
 
             const params = new URLSearchParams({
                 includes: includes, excludes: excludes, useRegex: useRegex, files: selectedFiles.join(',')
@@ -196,9 +199,13 @@ HTML_CONTENT = """
             const resultsDiv = document.getElementById('results');
 
             eventSource.onmessage = function(event) {
+                // 拦截器：如果正在停止，直接丢弃后续残余数据，不渲染DOM
+                if (isStopping) return;
+
                 if (event.data === '__DONE__') {
                     eventSource.close();
                     status.innerHTML = `搜索完成！共找到 <b style="color:green">${count}</b> 条匹配记录。`;
+                    document.getElementById('stopBtn').disabled = true;
                     return;
                 }
                 if (event.data.startsWith('__STATUS__')) {
@@ -212,7 +219,6 @@ HTML_CONTENT = """
                 div.innerText = event.data;
                 resultsDiv.appendChild(div);
 
-                // 性能保护机制
                 if (count > 10000) {
                     if (count === 10001) {
                         const warn = document.createElement('div');
@@ -225,15 +231,19 @@ HTML_CONTENT = """
                 }
             };
             eventSource.onerror = function() {
-                status.innerHTML = "搜索中断或发生网络错误。";
+                if (!isStopping) status.innerHTML = "搜索中断或发生网络错误。";
                 eventSource.close();
+                document.getElementById('stopBtn').disabled = true;
             };
         }
 
         function stopSearch() {
             if (eventSource) {
-                eventSource.close();
+                isStopping = true; // 立刻加锁，停止渲染
+                eventSource.close(); // 立刻切断前端网络流
+                eventSource = null;
                 document.getElementById('statusText').innerHTML = "用户手动停止搜索。";
+                document.getElementById('stopBtn').disabled = true;
             }
         }
     </script>
@@ -249,7 +259,7 @@ async def read_root():
 def get_folder_blocking():
     root = tk.Tk()
     root.withdraw()
-    root.attributes("-topmost", True)  # 保证弹窗在最前
+    root.attributes("-topmost", True)
     folder_path = filedialog.askdirectory(title="选择日志所在文件夹")
     root.destroy()
     return folder_path
@@ -265,10 +275,8 @@ def get_files_blocking():
 @app.get("/api/pick_folder")
 async def pick_folder():
     try:
-        # 将阻塞的 GUI 弹窗放到独立线程中执行，避免卡死 FastAPI 事件循环
         folder_path = await asyncio.to_thread(get_folder_blocking)
-        if not folder_path:
-            return {"files": [], "invalid_count": 0}
+        if not folder_path: return {"files": [], "invalid_count": 0}
             
         files = []
         for root_dir, _, filenames in os.walk(folder_path):
@@ -295,7 +303,7 @@ async def pick_files():
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
 
-# === 筛选与流式渲染逻辑 ===
+# === 筛选与流式渲染逻辑 (全面异步化优化) ===
 @app.get("/api/search")
 async def search_logs(request: Request, files: str = Query(...), includes: str = Query(""), excludes: str = Query(""), useRegex: str = Query("false")):
     
@@ -324,10 +332,14 @@ async def search_logs(request: Request, files: str = Query(...), includes: str =
                 yield f"data: __STATUS__当前匹配 {match_count} 条。开始读取: {os.path.basename(file_path)} ...{chr(10)}{chr(10)}"
             
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    for line in f:
+                # 异步逐行读取大文件，不阻塞主事件循环
+                async with aiofiles.open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                    async for line in f:
                         total_count += 1
-                        if await request.is_disconnected(): return
+                        
+                        # 关键优化点：让出控制权，瞬间响应客户端断开连接请求
+                        if total_count % 100 == 0:
+                            if await request.is_disconnected(): return
 
                         inc_match = all(p.search(line) if is_regex else (p in line) for p in inc_patterns) if inc_patterns else True
                         exc_match = any(p.search(line) if is_regex else (p in line) for p in exc_patterns) if exc_patterns else False
@@ -337,6 +349,7 @@ async def search_logs(request: Request, files: str = Query(...), includes: str =
                             if displayed_count < display_limit:
                                 displayed_count += 1
                                 yield f"data: [{os.path.basename(file_path)}] {line.strip()}{chr(10)}{chr(10)}"
+                                
             except Exception as e:
                 yield f"data: __STATUS__读取 {file_path} 失败: {str(e)}{chr(10)}{chr(10)}"
 

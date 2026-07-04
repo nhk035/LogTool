@@ -8,3 +8,22 @@ wheels/
 
 # Virtual environments
 .venv
+
+# uv
+uv.lock.bak
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+.env.*
+*.env

@@ -1,12 +1,10 @@
 [project]
 name = "logtool"
 version = "0.1.0"
-description = "Add your description here"
+description = "基于 Python FastAPI 的轻量级本地大文件日志极速筛选工具"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "aiofiles>=25.1.0",
     "fastapi>=0.139.0",
-    "requests>=2.34.2",
     "uvicorn>=0.49.0",
 ]

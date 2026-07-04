@@ -2,7 +2,9 @@
 import os
 import re
 import asyncio
-import aiofiles
+import queue
+import threading
+import time
 import tkinter as tk
 from tkinter import filedialog
 from fastapi import FastAPI, Query, Request
@@ -17,7 +19,7 @@ HTML_CONTENT = """
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <title>大文件日志筛选工具</title>
+    <title>大文件日志极速筛选工具</title>
     <style>
         body { font-family: 'Segoe UI', Arial, sans-serif; margin: 20px; background-color: #f0f2f5; color: #333; }
         .container { display: flex; flex-direction: column; gap: 15px; max-width: 1000px; margin: auto; }
@@ -192,18 +194,14 @@ HTML_CONTENT = """
 
             document.getElementById('results').innerHTML = '';
             const status = document.getElementById('statusText');
-            status.innerHTML = '<span class="spinner"></span> 正在准备读取和流式匹配... (500MB以上大文件请耐心等待)';
+            status.innerHTML = '<span class="spinner"></span> 正在后台极速读取和匹配...';
             
             if (eventSource) eventSource.close();
             isStopping = false;
             document.getElementById('stopBtn').disabled = false;
 
             const params = new URLSearchParams({
-                includes: includes, 
-                excludes: excludes, 
-                useRegex: useRegex, 
-                ignoreCase: ignoreCase, // 传递是否忽略大小写
-                files: selectedFiles.join(',')
+                includes: includes, excludes: excludes, useRegex: useRegex, ignoreCase: ignoreCase, files: selectedFiles.join(',')
             });
 
             eventSource = new EventSource('/api/search?' + params.toString());
@@ -314,7 +312,7 @@ async def pick_files():
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
 
-# === 筛选与流式渲染逻辑 (全面异步化优化) ===
+# === 极速筛选引擎 (原生同步读取 + 队列异步输出) ===
 @app.get("/api/search")
 async def search_logs(request: Request, files: str = Query(...), includes: str = Query(""), excludes: str = Query(""), useRegex: str = Query("false"), ignoreCase: str = Query("true")):
     
@@ -325,14 +323,12 @@ async def search_logs(request: Request, files: str = Query(...), includes: str =
     is_regex = useRegex.lower() == "true"
     is_ignore_case = ignoreCase.lower() == "true"
 
-    # 预编译正则表达式或进行文本预处理
+    # 预编译匹配规则
     if is_regex:
-        # 正则模式下，使用 re.IGNORECASE 标志
         flags = re.IGNORECASE if is_ignore_case else 0
         inc_patterns = [re.compile(k, flags) for k in inc_list]
         exc_patterns = [re.compile(k, flags) for k in exc_list]
     else:
-        # 文本模式下，如果忽略大小写，将关键词转为小写，稍后比对时也转小写
         if is_ignore_case:
             inc_patterns = [k.lower() for k in inc_list]
             exc_patterns = [k.lower() for k in exc_list]
@@ -340,49 +336,94 @@ async def search_logs(request: Request, files: str = Query(...), includes: str =
             inc_patterns = inc_list
             exc_patterns = exc_list
 
-    async def event_generator():
-        total_count = 0
-        match_count = 0
-        displayed_count = 0
-        display_limit = 10000
+    q = queue.Queue(maxsize=10000)
+    stop_event = threading.Event()
 
-        yield f"data: __STATUS__准备读取文件...{chr(10)}{chr(10)}"
-        
-        for file_path in file_list:
-            if total_count > 0:
-                yield f"data: __STATUS__当前匹配 {match_count} 条。开始读取: {os.path.basename(file_path)} ...{chr(10)}{chr(10)}"
+    def background_worker():
+        try:
+            total_count = 0
+            match_count = 0
+            displayed_count = 0
+            display_limit = 10000
+
+            q.put_nowait("data: __STATUS__正在极速扫描...\n\n")
             
-            try:
-                async with aiofiles.open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    async for line in f:
-                        total_count += 1
-                        
-                        if total_count % 100 == 0:
-                            if await request.is_disconnected(): return
+            for file_path in file_list:
+                if stop_event.is_set(): break
+                if total_count > 0:
+                    while q.full():
+                        if stop_event.is_set(): break
+                        time.sleep(0.01)
+                    if stop_event.is_set(): break
+                    q.put_nowait(f"data: __STATUS__当前匹配 {match_count} 条。开始读取: {os.path.basename(file_path)} ...\n\n")
+                
+                try:
+                    # Python 最快的原生同步读取方法
+                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                        for line in f:
+                            if stop_event.is_set(): break
+                            total_count += 1
+                            
+                            if is_ignore_case and not is_regex:
+                                check_line = line.lower()
+                            else:
+                                check_line = line
 
-                        # 大小写处理逻辑
-                        if is_ignore_case and not is_regex:
-                            check_line = line.lower()
-                        else:
-                            check_line = line
+                            inc_match = all(p.search(check_line) if is_regex else (p in check_line) for p in inc_patterns) if inc_patterns else True
+                            exc_match = any(p.search(check_line) if is_regex else (p in check_line) for p in exc_patterns) if exc_patterns else False
 
-                        inc_match = all(p.search(check_line) if is_regex else (p in check_line) for p in inc_patterns) if inc_patterns else True
-                        exc_match = any(p.search(check_line) if is_regex else (p in check_line) for p in exc_patterns) if exc_patterns else False
+                            if inc_match and not exc_match:
+                                match_count += 1
+                                if displayed_count < display_limit:
+                                    displayed_count += 1
+                                    
+                                    # 简易防背压机制：如果前端收得慢队列满了，稍等一下，既能保护内存也能调节速度
+                                    while q.full():
+                                        if stop_event.is_set(): break
+                                        time.sleep(0.01)
+                                    if stop_event.is_set(): break
+                                    q.put_nowait(f"data: [{os.path.basename(file_path)}] {line.strip()}\n\n")
+                except Exception as e:
+                    while q.full():
+                        if stop_event.is_set(): break
+                        time.sleep(0.01)
+                    if stop_event.is_set(): break
+                    q.put_nowait(f"data: __STATUS__读取 {file_path} 失败: {str(e)}\n\n")
+            
+            q.put_nowait("data: __DONE__\n\n")
+        except Exception as e:
+            try: 
+                q.put_nowait(f"data: __STATUS__发生严重错误: {str(e)}\n\n")
+                q.put_nowait("data: __DONE__\n\n")
+            except: pass
 
-                        if inc_match and not exc_match:
-                            match_count += 1
-                            if displayed_count < display_limit:
-                                displayed_count += 1
-                                yield f"data: [{os.path.basename(file_path)}] {line.strip()}{chr(10)}{chr(10)}"
-                                
-            except Exception as e:
-                yield f"data: __STATUS__读取 {file_path} 失败: {str(e)}{chr(10)}{chr(10)}"
+    async def event_generator():
+        loop = asyncio.get_running_loop()
+        
+        t = threading.Thread(target=background_worker, daemon=True)
+        t.start()
 
-        yield f"data: __DONE__{chr(10)}{chr(10)}"
+        try:
+            while True:
+                if await request.is_disconnected():
+                    stop_event.set()
+                    break
+                
+                # 零阻塞式抓取队列数据，比同步阻塞 await 更加稳定
+                try:
+                    msg = q.get_nowait()
+                    if msg == "data: __DONE__\n\n":
+                        break
+                    yield msg
+                except queue.Empty:
+                    # 队列为空时让出控制权，给前端检测是否断开的时间
+                    await asyncio.sleep(0.01)
+        finally:
+            stop_event.set()
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 if __name__ == "__main__":
     print("日志工具已启动，请在浏览器访问: http://127.0.0.1:8000")
-    print("提示: 点击网页上的按钮会弹出系统原生的选择框。")
+    print("极速版启动完毕。")
     uvicorn.run(app, host="0.0.0.0", port=8000)
